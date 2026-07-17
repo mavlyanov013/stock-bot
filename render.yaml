@@ -1,0 +1,12 @@
+services:
+  - type: worker
+    name: stock-bot
+    runtime: php
+    buildCommand: |
+      composer install --no-dev --optimize-autoloader
+      npm install
+      npm run build
+    startCommand: php artisan migrate --force && php artisan stocks:sync && php artisan stocks:check --loop
+    envVars:
+      - key: APP_ENV
+        value: production
