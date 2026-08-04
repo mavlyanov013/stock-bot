@@ -14,6 +14,4 @@ RUN composer install --no-dev --optimize-autoloader
 RUN npm install
 RUN npm run build
 
-CMD php artisan migrate --force && \
-    php artisan stocks:sync && \
-    php artisan stocks:check --loop
+CMD ["sh", "-c", "php artisan migrate --force && php artisan stocks:sync && php artisan stocks:check --loop"]

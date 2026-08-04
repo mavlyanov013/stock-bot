@@ -16,6 +16,8 @@ class SyncStocksCommand extends Command
     {
         $securities = $uzse->getSecurities();
 
+        $this->info("Fetched: ".count($securities));
+
         if ($securities === []) {
             $this->error('No securities fetched from UZSE.');
 
