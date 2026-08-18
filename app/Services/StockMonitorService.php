@@ -114,6 +114,14 @@ class StockMonitorService
                 'price' => $stock->last_price,
             ]);
 
+            Log::info('Alert debug', [
+                'symbol' => $stock->symbol,
+                'previous_price' => $previousPrice,
+                'new_price' => $newPrice,
+                'price_changed' => $priceChanged,
+                'quantity' => $history['quantity'],
+            ]);
+
             if ($this->shouldSendPriceAlert($history, $priceChanged)) {
                 $change = $newPrice - $previousPrice;
                 $pct = $previousPrice != 0 ? ($change / $previousPrice) * 100 : 0;
