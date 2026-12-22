@@ -20,4 +20,4 @@ RUN composer install --no-dev --optimize-autoloader
 RUN npm install
 RUN npm run build
 
-CMD ["sh","-c","echo START && php artisan migrate --force && echo MIGRATED && php artisan stocks:sync && echo SYNCED && php artisan stocks:check --loop"]
+CMD ["sh", "/app/docker/start.sh"]
