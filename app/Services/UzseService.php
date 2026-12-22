@@ -2,9 +2,6 @@
 
 namespace App\Services;
 
-use Illuminate\Http\Client\ConnectionException;
-use Illuminate\Http\Client\RequestException;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Symfony\Component\DomCrawler\Crawler;
@@ -13,14 +10,19 @@ class UzseService
 {
     private const BASE_URL = 'https://www.uzse.uz';
 
+    /**
+     * uzse.uz rejects a bare "Mozilla/5.0" user agent (403 / 502), so send a full browser one.
+     */
+    private const USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
+
     public function getSecurities(): array
     {
         try {
-            $response = Http::withoutVerifying()
-                ->withHeaders($this->htmlHeaders())
+            $response = Http::withHeaders($this->jsonHeaders())
                 ->timeout(30)
+                ->retry(2, 1000, throw: false)
                 ->get(self::BASE_URL.'/isu_infos/names', ['mkt_id' => 'STK']);
-        } catch (ConnectionException|RequestException|\Throwable $e) {
+        } catch (\Throwable $e) {
             Log::error('Failed to fetch UZSE securities list', ['error' => $e->getMessage()]);
 
             return [];
@@ -34,7 +36,15 @@ class UzseService
 
         $securities = [];
 
-        foreach ($response->json() as $row) {
+        $rows = $response->json();
+
+        if (! is_array($rows)) {
+            Log::error('UZSE securities list is not JSON', ['body' => mb_substr($response->body(), 0, 200)]);
+
+            return [];
+        }
+
+        foreach ($rows as $row) {
             if (! is_array($row) || count($row) < 3) {
                 continue;
             }
@@ -113,15 +123,12 @@ class UzseService
 
     private function fetchStockHistoryPage(string $isin): ?Crawler
     {
-        $cacheKey = "uzse:history:{$isin}";
-        Cache::forget($cacheKey);
-
         try {
-            $response = Http::withoutVerifying()
-                ->withHeaders($this->historyHeaders())
+            $response = Http::withHeaders($this->historyHeaders())
                 ->withOptions(['force_ip_resolve' => 'v4'])
-                ->timeout(10)
+                ->timeout(20)
                 ->connectTimeout(5)
+                ->retry(2, 1000, throw: false)
                 ->get(self::BASE_URL.'/isu_infos/STK', [
                     'isu_cd' => $isin,
                     '_' => (string) microtime(true),
@@ -137,7 +144,7 @@ class UzseService
             }
 
             return new Crawler($response->body());
-        } catch (ConnectionException|RequestException|\Throwable $e) {
+        } catch (\Throwable $e) {
             Log::error('Failed to fetch UZSE stock history', [
                 'isin' => $isin,
                 'error' => $e->getMessage(),
@@ -148,23 +155,9 @@ class UzseService
     }
 
     /**
-     * @return list<array{date: string, price: float, change: float, quantity: int, volume: float, timestamp: int}>
-     */
-    private function fetchStockHistoryRows(string $isin): array
-    {
-        $crawler = $this->fetchStockHistoryPage($isin);
-
-        if ($crawler === null) {
-            return [];
-        }
-
-        return $this->parseAllStockHistoryRows($crawler);
-    }
-
-    /**
      * Latest trade from today's session (summary block or intraday table).
      *
-     * @return array{date: string, price: float, change: float, quantity: int, volume: float, timestamp: int}
+     * @return array{date: string, price: float, change: float, quantity: int, volume: float, timestamp: int}|array{}
      */
     private function parseLatestTrade(Crawler $crawler): array
     {
@@ -178,7 +171,9 @@ class UzseService
     }
 
     /**
-     * @return array{date: string, price: float, change: float, quantity: int, volume: float, timestamp: int}
+     * Older page layout: a summary block with the last price. Kept in case it comes back.
+     *
+     * @return array{date: string, price: float, change: float, quantity: int, volume: float, timestamp: int}|array{}
      */
     private function parseLatestTradeSummary(Crawler $crawler): array
     {
@@ -199,72 +194,122 @@ class UzseService
         }
 
         $price = $this->parsePrice($priceNodes->first()->text());
-
-        if ($price <= 0) {
-            return [];
-        }
-
-        $change = 0.0;
-        $quantity = 0;
-        $volume = 0.0;
-        $tables = $crawler->filter('table');
-
-        if ($tables->count() >= 2) {
-            $cells = $tables->eq(1)->filter('tr')->eq(1)->filter('td');
-
-            if ($cells->count() >= 3) {
-                $change = $this->parseChange($cells->eq(0));
-                $quantity = $this->parseQuantity($cells->eq(1)->text());
-                $volume = $this->parseVolume($cells->eq(2)->text());
-            }
-        }
-
         $timestamp = $this->parseTradeDate($date);
 
-        if ($timestamp === null) {
+        if ($price <= 0 || $timestamp === null) {
             return [];
         }
 
         return [
             'date' => $date,
             'price' => $price,
-            'change' => $change,
-            'quantity' => $quantity,
-            'volume' => $volume,
+            'change' => 0.0,
+            'quantity' => 0,
+            'volume' => 0.0,
             'timestamp' => $timestamp,
         ];
     }
 
     /**
-     * @return array{date: string, price: float, change: float, quantity: int, volume: float, timestamp: int}
+     * The "Время" table lists every trade of the last trading day, newest first
+     * ("22 дек., 16:02 | 108.5 | ▲ 1.5 | 500 | 54,250"). The change column is
+     * against the previous day's close.
+     *
+     * Returns the latest trade's price and change, with quantity and volume
+     * summed over the whole day, so they match the daily history row.
+     *
+     * @return array{date: string, price: float, change: float, quantity: int, volume: float, timestamp: int}|array{}
      */
     private function parseIntradayLatestRow(Crawler $crawler): array
     {
-        $tables = $crawler->filter('table');
+        $table = $this->findTable($crawler, 'Время');
 
-        if ($tables->count() < 4) {
+        if ($table === null) {
             return [];
         }
 
-        return $this->parseHistoryTableRow($tables->eq(3)->filter('tr')->eq(1));
+        $trades = $this->parseTableRows($table);
+
+        if ($trades === []) {
+            return [];
+        }
+
+        $latest = $trades[0];
+        $day = date('Y-m-d', $latest['timestamp']);
+
+        $sameDay = array_filter($trades, fn (array $t) => date('Y-m-d', $t['timestamp']) === $day);
+        $latest['quantity'] = array_sum(array_column($sameDay, 'quantity'));
+        $latest['volume'] = round(array_sum(array_column($sameDay, 'volume')), 2);
+
+        return $latest;
     }
 
     /**
-     * @return array{date: string, price: float, change: float, quantity: int, volume: float, timestamp: int}
+     * @return array{date: string, price: float, change: float, quantity: int, volume: float, timestamp: int}|array{}
      */
     private function parseDailyHistoryLatestRow(Crawler $crawler): array
     {
-        $tables = $crawler->filter('table');
-
-        if ($tables->count() < 5) {
-            return [];
-        }
-
-        return $this->parseHistoryTableRow($tables->eq(4)->filter('tr')->eq(1));
+        return $this->parseAllStockHistoryRows($crawler)[0] ?? [];
     }
 
     /**
-     * @return array{date: string, price: float, change: float, quantity: int, volume: float, timestamp: int}
+     * The daily history table ("Дата | Цена закрытия | Изменение | ..."), newest first.
+     *
+     * @return list<array{date: string, price: float, change: float, quantity: int, volume: float, timestamp: int}>
+     */
+    private function parseAllStockHistoryRows(Crawler $crawler): array
+    {
+        $table = $this->findTable($crawler, 'Цена закрытия');
+
+        return $table === null ? [] : $this->parseTableRows($table);
+    }
+
+    /**
+     * Find a table by a word in its header row. The page layout changes from time
+     * to time, so tables are never picked by their position on the page.
+     */
+    private function findTable(Crawler $crawler, string $header): ?Crawler
+    {
+        $found = null;
+
+        $crawler->filter('table')->each(function (Crawler $table) use ($header, &$found) {
+            if ($found !== null) {
+                return;
+            }
+
+            $headers = implode(' ', $table->filter('th')->each(fn (Crawler $th) => $th->text()));
+
+            if (str_contains($headers, $header)) {
+                $found = $table;
+            }
+        });
+
+        return $found;
+    }
+
+    /**
+     * @return list<array{date: string, price: float, change: float, quantity: int, volume: float, timestamp: int}>
+     */
+    private function parseTableRows(Crawler $table): array
+    {
+        $rows = [];
+
+        $table->filter('tr')->each(function (Crawler $row) use (&$rows) {
+            $parsed = $this->parseHistoryTableRow($row);
+
+            if ($parsed !== []) {
+                $rows[] = $parsed;
+            }
+        });
+
+        // Stable sort: rows with the same timestamp keep the page's (newest first) order.
+        usort($rows, fn (array $a, array $b) => $b['timestamp'] <=> $a['timestamp']);
+
+        return $rows;
+    }
+
+    /**
+     * @return array{date: string, price: float, change: float, quantity: int, volume: float, timestamp: int}|array{}
      */
     private function parseHistoryTableRow(Crawler $row): array
     {
@@ -274,12 +319,17 @@ class UzseService
             return [];
         }
 
-        $dateText = trim($cells->eq(0)->text());
+        $dateText = trim(preg_replace('/\s+/u', ' ', $cells->eq(0)->text()));
         $price = $this->parsePrice($cells->eq(1)->text());
         $timestamp = $this->parseTradeDate($dateText);
 
         if ($price <= 0 || $timestamp === null) {
             return [];
+        }
+
+        // Intraday rows say "22 дек., 16:02"; the rest of the app expects "22.12.2026, 16:02".
+        if (! preg_match('/^\d{1,2}\.\d{1,2}\.\d{4}/', $dateText)) {
+            $dateText = date('d.m.Y, H:i', $timestamp);
         }
 
         return [
@@ -314,15 +364,19 @@ class UzseService
         return $row;
     }
 
+    /**
+     * Latest value of the UPI price index. The old /indices endpoint is gone (404);
+     * the site's index page now loads its daily values from /api/upi/upi/history.
+     */
     public function getIndex(): float
     {
         try {
-            $response = Http::withoutVerifying()
-                ->withHeaders($this->jsonHeaders())
-                ->timeout(10)
+            $response = Http::withHeaders($this->jsonHeaders())
+                ->timeout(20)
                 ->connectTimeout(5)
-                ->get(self::BASE_URL.'/indices');
-        } catch (ConnectionException|RequestException $e) {
+                ->retry(2, 1000, throw: false)
+                ->get(self::BASE_URL.'/api/upi/upi/history');
+        } catch (\Throwable $e) {
             Log::error('Failed to fetch UZSE index', ['error' => $e->getMessage()]);
 
             return 0.0;
@@ -334,32 +388,20 @@ class UzseService
             return 0.0;
         }
 
-        $data = $response->json();
+        $points = array_filter(
+            is_array($response->json()) ? $response->json() : [],
+            fn ($p) => is_array($p) && isset($p['tradeDate']) && is_numeric($p['value'] ?? null),
+        );
 
-        return (float) ($data['last_index']['idx'] ?? 0);
-    }
+        if ($points === []) {
+            Log::error('UZSE index response has no values');
 
-    private function parseAllStockHistoryRows(Crawler $crawler): array
-    {
-        $tables = $crawler->filter('table');
-
-        if ($tables->count() < 5) {
-            return [];
+            return 0.0;
         }
 
-        $rows = [];
+        usort($points, fn (array $a, array $b) => strcmp((string) $a['tradeDate'], (string) $b['tradeDate']));
 
-        $tables->eq(4)->filter('tr')->each(function (Crawler $row) use (&$rows) {
-            $parsed = $this->parseHistoryTableRow($row);
-
-            if ($parsed !== []) {
-                $rows[] = $parsed;
-            }
-        });
-
-        usort($rows, fn (array $a, array $b) => $b['timestamp'] <=> $a['timestamp']);
-
-        return $rows;
+        return round((float) end($points)['value'], 2);
     }
 
     /**
@@ -388,46 +430,32 @@ class UzseService
             );
         }
 
-        if (preg_match('/^(\d{1,2})\s+([а-яё]+)\s+(\d{4}),?\s*(\d{1,2}):(\d{2})/iu', $text, $matches)) {
+        // "22 декабря 2026, 16:02", "22 дек. 2026, 16:02", "22 дек., 16:02", "22 декабря 2026"
+        if (preg_match('/^(\d{1,2})\s+([а-яё]+)\.?(?:\s+(\d{4}))?(?:,?\s*(\d{1,2}):(\d{2}))?$/iu', $text, $matches)) {
             $month = $this->russianMonthToNumber($matches[2]);
 
             if ($month === null) {
                 return null;
             }
 
-            return $this->buildTimestamp(
-                (int) $matches[3],
-                $month,
-                (int) $matches[1],
-                (int) $matches[4],
-                (int) $matches[5],
-            );
-        }
+            $day = (int) $matches[1];
+            $hour = isset($matches[4]) && $matches[4] !== '' ? (int) $matches[4] : 0;
+            $minute = isset($matches[5]) && $matches[5] !== '' ? (int) $matches[5] : 0;
 
-        if (preg_match('/^(\d{1,2})\s+([а-яё]+),?\s*(\d{1,2}):(\d{2})/iu', $text, $matches)) {
-            $month = $this->russianMonthToNumber($matches[2]);
-
-            if ($month === null) {
-                return null;
+            if (isset($matches[3]) && $matches[3] !== '') {
+                return $this->buildTimestamp((int) $matches[3], $month, $day, $hour, $minute);
             }
 
-            return $this->buildTimestamp(
-                (int) date('Y'),
-                $month,
-                (int) $matches[1],
-                (int) $matches[3],
-                (int) $matches[4],
-            );
-        }
+            // No year: it is this year, unless that would be in the future
+            // (e.g. "30 дек." read on 2 January belongs to last year).
+            $year = (int) date('Y');
+            $timestamp = $this->buildTimestamp($year, $month, $day, $hour, $minute);
 
-        if (preg_match('/^(\d{1,2})\s+([а-яё]+)\s+(\d{4})$/iu', $text, $matches)) {
-            $month = $this->russianMonthToNumber($matches[2]);
-
-            if ($month === null) {
-                return null;
+            if ($timestamp !== null && $timestamp > time() + 86400) {
+                $timestamp = $this->buildTimestamp($year - 1, $month, $day, $hour, $minute);
             }
 
-            return $this->buildTimestamp((int) $matches[3], $month, (int) $matches[1]);
+            return $timestamp;
         }
 
         return null;
@@ -449,22 +477,23 @@ class UzseService
 
     private function russianMonthToNumber(string $month): ?int
     {
-        $month = mb_strtolower(trim($month));
+        $month = mb_strtolower(trim($month, " \t."));
 
+        // The site uses both full ("декабря") and short ("дек.", "сент.") month names.
         $prefixes = [
-            'январ' => 1,
-            'феврал' => 2,
-            'март' => 3,
-            'апрел' => 4,
+            'янв' => 1,
+            'фев' => 2,
+            'мар' => 3,
+            'апр' => 4,
             'май' => 5,
             'мая' => 5,
             'июн' => 6,
             'июл' => 7,
-            'август' => 8,
-            'сентябр' => 9,
-            'октябр' => 10,
-            'ноябр' => 11,
-            'декабр' => 12,
+            'авг' => 8,
+            'сен' => 9,
+            'окт' => 10,
+            'ноя' => 11,
+            'дек' => 12,
         ];
 
         foreach ($prefixes as $prefix => $number) {
@@ -515,8 +544,9 @@ class UzseService
     private function htmlHeaders(): array
     {
         return [
-            'Accept' => 'text/html,application/json',
-            'User-Agent' => 'Mozilla/5.0',
+            'Accept' => 'text/html,application/xhtml+xml',
+            'Accept-Language' => 'ru,uz;q=0.9,en;q=0.8',
+            'User-Agent' => self::USER_AGENT,
         ];
     }
 
@@ -532,7 +562,8 @@ class UzseService
     {
         return [
             'Accept' => 'application/json',
-            'User-Agent' => 'Mozilla/5.0',
+            'Accept-Language' => 'ru,uz;q=0.9,en;q=0.8',
+            'User-Agent' => self::USER_AGENT,
         ];
     }
 }

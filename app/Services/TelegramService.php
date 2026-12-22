@@ -23,8 +23,7 @@ class TelegramService
             return;
         }
 
-        $response = Http::withoutVerifying()
-            ->timeout(15)
+        $response = Http::timeout(15)
             ->post("https://api.telegram.org/bot{$token}/sendMessage", [
                 'chat_id' => $chatId,
                 'text' => $html,

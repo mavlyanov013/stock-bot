@@ -24,7 +24,7 @@ class StockMonitorService
 
     public function check(?Command $command = null): void
     {
-        $minChange = (float) config('services.uzse.min_change', 1);
+        $minChange = (float) config('services.uzse.min_change', 0);
         $stocks = Stock::whereNotNull('isin')->get();
 
         if ($stocks->isEmpty()) {
@@ -97,7 +97,9 @@ class StockMonitorService
 
             $this->updateWeekOpenPrice($stock, $newPrice, $history);
 
+            // Any real change counts; UZSE_MIN_CHANGE can raise the bar (in so'm).
             $priceChanged = $previousPrice !== null
+                && abs($newPrice - $previousPrice) > 0.000001
                 && abs($newPrice - $previousPrice) >= $minChange;
 
             if ($priceChanged) {
@@ -798,9 +800,10 @@ class StockMonitorService
 
     private function shouldSendPriceAlert(array $quote, bool $priceChanged): bool
     {
+        // Stocks cheaper than UZSE_MIN_PRICE are skipped (default 0: all stocks).
         return $priceChanged
             && $quote['quantity'] > 0
-            && $quote['price'] > 100;
+            && $quote['price'] >= (float) config('services.uzse.min_price', 0);
     }
 
     private function checkIndex(): void

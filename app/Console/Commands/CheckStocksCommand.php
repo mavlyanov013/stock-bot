@@ -2,11 +2,10 @@
 
 namespace App\Console\Commands;
 
-
-use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Carbon;
 use App\Services\StockMonitorService;
 use Illuminate\Console\Command;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 
 class CheckStocksCommand extends Command
 {
@@ -37,35 +36,40 @@ class CheckStocksCommand extends Command
 
         $monitor->check($this);
 
-        $this->sendDailySummaryIfNeeded($monitor);
+        $this->sendSummariesIfDue($monitor);
 
         $this->info('Done.');
     }
-    private function sendDailySummaryIfNeeded(StockMonitorService $monitor): void
+
+    /**
+     * One pass over all stocks takes several minutes (about 5 s per stock), so the
+     * summaries are sent on the first run at or after 16:05, not only at 16:05 sharp,
+     * which a run almost never hits. A cache key makes sure each goes out once.
+     */
+    private function sendSummariesIfDue(StockMonitorService $monitor): void
     {
         $now = Carbon::now('Asia/Tashkent');
 
-        // Faqat ish kunlari
-        if ($now->isWeekend()) {
+        if ($now->isWeekend() || $now->format('H:i') < '16:05') {
             return;
         }
 
-        // 16:05 dan 16:05:59 gacha
-        if ($now->format('H:i') !== '16:05') {
-            return;
+        $dailyKey = 'daily-summary-'.$now->toDateString();
+
+        if (! Cache::has($dailyKey)) {
+            $this->info('Sending daily summary...');
+
+            if ($monitor->sendDailySummary($this)) {
+                Cache::put($dailyKey, true, $now->copy()->endOfDay());
+            }
         }
 
-        $cacheKey = 'daily-summary-'.$now->toDateString();
+        $weeklyKey = 'weekly-summary-'.$now->format('o-W');
 
-        // Bugun yuborilgan bo'lsa qayta yubormaydi
-        if (Cache::has($cacheKey)) {
-            return;
-        }
-
-        $this->info('Sending daily summary...');
-
-        if ($monitor->sendDailySummary($this)) {
-            Cache::put($cacheKey, true, $now->copy()->endOfDay());
+        if ($now->isFriday() && ! Cache::has($weeklyKey)) {
+            $this->info('Sending weekly summary...');
+            $monitor->sendWeeklySummary($this);
+            Cache::put($weeklyKey, true, $now->copy()->endOfWeek());
         }
     }
 }

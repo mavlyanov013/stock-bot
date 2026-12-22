@@ -8,13 +8,9 @@ Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
 
-Schedule::command('stocks:check')->everyFiveMinutes();
-
-Schedule::command('stocks:daily-summary')
-    ->weekdays()
-    ->dailyAt('16:05')
-    ->timezone('Asia/Tashkent');
-
-Schedule::command('stocks:weekly-summary')
-    ->weeklyOn(5, '16:05')
-    ->timezone('Asia/Tashkent');
+// stocks:check also sends the daily summary (after 16:05 on weekdays) and the
+// weekly one (Fridays), so the scheduler and `stocks:check --loop` (used on
+// Render/Docker) behave the same. One pass takes several minutes: never overlap.
+Schedule::command('stocks:check')
+    ->everyFiveMinutes()
+    ->withoutOverlapping(30);

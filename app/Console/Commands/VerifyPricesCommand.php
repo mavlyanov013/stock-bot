@@ -36,13 +36,14 @@ class VerifyPricesCommand extends Command
                 continue;
             }
 
-            $formatted = number_format($quote['price'], 0, '.', ' ')." so'm";
+            $decimals = fmod($quote['price'], 1.0) == 0.0 ? 0 : 2;
+            $formatted = number_format($quote['price'], $decimals, '.', ' ')." so'm";
             $this->line(sprintf(
                 '%-6s | %-12s | %-10s | %s',
                 $symbol,
                 $formatted,
                 $quote['date'],
-                number_format($quote['quantity'], 0, '.', '.'),
+                number_format($quote['quantity'], 0, '.', ' '),
             ));
         }
 

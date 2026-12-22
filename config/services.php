@@ -41,7 +41,10 @@ return [
     ],
 
     'uzse' => [
-        'min_change' => env('UZSE_MIN_CHANGE', 1),
+        // Smallest price change (so'm) that triggers an alert; 0 = every change.
+        'min_change' => env('UZSE_MIN_CHANGE', 0),
+        // Stocks cheaper than this (so'm) get no price alerts; 0 = all stocks.
+        'min_price' => env('UZSE_MIN_PRICE', 0),
     ],
 
 ];
