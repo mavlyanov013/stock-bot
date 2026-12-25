@@ -9,6 +9,9 @@ DB_RETRY_DELAY="${DB_RETRY_DELAY:-3}"
 
 echo START
 
+# Show which database host is used and which variables set it (no passwords).
+php artisan db:where || true
+
 attempt=1
 until php artisan migrate --force; do
     if [ "$attempt" -ge "$DB_RETRIES" ]; then
